@@ -1,166 +1,209 @@
 import cv2
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps
 
 # Page Config
 st.set_page_config(
-    page_title="Pro Cine Color Grader", page_icon="🎬", layout="wide"
+    page_title="Cinematic Pro Color Grader", page_icon="🎬", layout="wide"
 )
 
 
-# --- Advanced Color Matcher (Professional iPhone/Lightroom style) ---
-def professional_color_match(source_img, target_img):
-    """Copies color grading accurately while protecting skin tones using LAB color space"""
+# --- Advanced Color Matching (Reference Grade Transfer) ---
+def apply_color_matching(source_img, target_img):
     src = np.array(source_img)
     tgt = np.array(target_img)
 
-    # Convert RGB to BGR for OpenCV
-    src = cv2.cvtColor(src, cv2.COLOR_RGB2BGR)
-    tgt = cv2.cvtColor(tgt, cv2.COLOR_RGB2BGR)
+    # Convert to LAB color space
+    src_lab = cv2.cvtColor(src, cv2.COLOR_RGB2LAB).astype("float32")
+    tgt_lab = cv2.cvtColor(tgt, cv2.COLOR_RGB2LAB).astype("float32")
 
-    # Convert to LAB color space (L=Lightness, A/B=Color channels)
-    src_lab = cv2.cvtColor(src, cv2.COLOR_BGR2LAB).astype("float32")
-    tgt_lab = cv2.cvtColor(tgt, cv2.COLOR_BGR2LAB).astype("float32")
-
-    # Match mean and standard deviation for each channel (L, A, B)
+    # Match mean and standard deviation for each channel
     for i in range(3):
-        src_mean, src_std = np.mean(src_lab[:, :, i]), np.std(src_lab[:, :, i])
-        tgt_mean, tgt_std = np.mean(tgt_lab[:, :, i]), np.std(tgt_lab[:, :, i])
+        s_mean, s_std = np.mean(src_lab[:, :, i]), np.std(src_lab[:, :, i])
+        t_mean, t_std = np.mean(tgt_lab[:, :, i]), np.std(tgt_lab[:, :, i])
 
-        # Prevent division by zero
-        if src_std == 0:
-            src_std = 1e-5
+        if s_std > 0:
+            src_lab[:, :, i] = (
+                (src_lab[:, :, i] - s_mean) * (t_std / s_std)
+            ) + t_mean
 
-        # Normalize and apply target characteristics
-        src_lab[:, :, i] = (
-            src_lab[:, :, i] - src_mean
-        ) * (tgt_std / src_std) + tgt_mean
-
-    # Clip values to valid range [0, 255] and convert back
     src_lab = np.clip(src_lab, 0, 255).astype("uint8")
-    matched_bgr = cv2.cvtColor(src_lab, cv2.COLOR_LAB2BGR)
-
-    # Blend slightly with original to keep natural details (85% graded, 15% original)
-    final_img = cv2.addWeighted(matched_bgr, 0.85, src, 0.15, 0)
-
-    # Convert back to RGB for Streamlit
-    return cv2.cvtColor(final_img, cv2.COLOR_BGR2RGB)
+    matched_img = cv2.cvtColor(src_lab, cv2.COLOR_LAB2RGB)
+    return Image.fromarray(matched_img)
 
 
-# --- Manual Color Grader ---
-def manual_grading(
+# --- Manual Professional Adjustments ---
+def apply_manual_adjustments(
     image,
     brightness,
     contrast,
-    saturation,
-    temperature,
-    tint,
+    exposure,
     shadows,
     highlights,
+    saturation,
     sharpness,
+    clarity,
+    vignette,
 ):
-    img = np.array(image)
-    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+    img = image.copy()
 
-    # 1. Brightness & Contrast
-    img = cv2.convertScaleAbs(img, alpha=contrast, beta=brightness)
+    # Brightness & Contrast
+    if brightness != 0:
+        enhancer = ImageEnhance.Brightness(img)
+        img = enhancer.enhance(1.0 + (brightness / 100.0))
 
-    # 2. Saturation
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype("float32")
-    hsv[:, :, 1] *= saturation
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1], 0, 255)
-    img = cv2.cvtColor(hsv.astype("uint8"), cv2.COLOR_HSV2BGR)
+    if contrast != 1.0:
+        enhancer = ImageEnhance.Contrast(img)
+        img = enhancer.enhance(contrast)
 
-    # 3. Temperature & Tint (Warm/Cool & Green/Magenta)
-    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype("float32")
-    l, a, b = cv2.split(lab)
-    a += tint * 0.5  # Magenta/Green
-    b += temperature * 0.5  # Blue/Yellow
-    lab = cv2.merge(
-        (np.clip(l, 0, 255), np.clip(a, 0, 255), np.clip(b, 0, 255))
-    )
-    img = cv2.cvtColor(lab.astype("uint8"), cv2.COLOR_LAB2BGR)
+    # Saturation
+    if saturation != 1.0:
+        enhancer = ImageEnhance.Color(img)
+        img = enhancer.enhance(saturation)
 
-    # 4. Sharpness
-    if sharpness > 0:
-        kernel = (
-            np.array([[0, -1, 0], [-1, 4 + sharpness, -1], [0, -1, 0]])
-            / (sharpness + 1)
-        ) * 1.2
-        img = cv2.filter2D(img, -1, kernel)
+    # Sharpness & Clarity
+    if sharpness > 1.0:
+        enhancer = ImageEnhance.Sharpness(img)
+        img = enhancer.enhance(sharpness)
 
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    # Convert to OpenCV for advanced tone mapping
+    img_np = np.array(img)
+
+    # Exposure / Shadows / Highlights using CLAHE & Tone Curves
+    if shadows != 0 or highlights != 0 or exposure != 0:
+        lab = cv2.cvtColor(img_np, cv2.COLOR_RGB2LAB)
+        l, a, b = cv2.split(lab)
+        l = l.astype("float32")
+
+        # Exposure adjustment
+        if exposure != 0:
+            l += exposure * 2.0
+
+        # Shadows & Highlights simulation
+        if shadows != 0:
+            shadow_mask = l < 128
+            l[shadow_mask] += shadows * 0.5
+
+        if highlights != 0:
+            highlight_mask = l >= 128
+            l[highlight_mask] += highlights * 0.5
+
+        l = np.clip(l, 0, 255).astype("uint8")
+        img_np = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB)
+
+    # Vignette Effect
+    if vignette > 0:
+        rows, cols = img_np.shape[:2]
+        kernel_x = cv2.getGaussianKernel(cols, cols / (2.0 - (vignette / 100.0)))
+        kernel_y = cv2.getGaussianKernel(rows, rows / (2.0 - (vignette / 100.0)))
+        mask = kernel_y * kernel_x.T
+        mask = mask / mask.max()
+        for i in range(3):
+            img_np[:, :, i] = img_np[:, :, i] * mask
+
+    return Image.fromarray(np.clip(img_np, 0, 255).astype("uint8"))
 
 
-# --- Streamlit UI ---
-st.title("🎬 Pro Cine Color Grader & AI Matcher")
+# --- UI Layout ---
+st.sidebar.title("🎛️ Studio Controls")
+mode = st.sidebar.radio(
+    "Select Mode", ["AI Color Matcher", "Manual Professional"]
+)
+
+st.title("🎬 Cinematic AI & Pro Color Grader")
 st.write(
-    "True cinematic grading, professional adjustments, and accurate color-matching like iPhone/Lightroom!"
+    "True cinematic grading, professional adjustments, and accurate color matching!"
 )
 
-# Sidebar
-st.sidebar.header("🎛️ Studio Controls")
-mode = st.sidebar.radio("Mode", ["AI Color Matcher", "Manual Professional"])
+# --- AI Matcher Mode ---
+if mode == "AI Color Matcher":
+    st.sidebar.subheader("📤 Upload Images")
+    source_file = st.sidebar.file_uploader(
+        "Upload Original Image", type=["jpg", "jpeg", "png"]
+    )
+    reference_file = st.sidebar.file_uploader(
+        "Upload Graded Reference Image", type=["jpg", "jpeg", "png"]
+    )
 
-uploaded_file = st.sidebar.file_uploader(
-    "Upload Your Image", type=["jpg", "jpeg", "png"]
-)
+    if source_file and reference_file:
+        src_img = Image.open(source_file).convert("RGB")
+        ref_img = Image.open(reference_file).convert("RGB")
 
-if uploaded_file is not None:
-    image = Image.open(uploaded_file)
+        col1, col2 = st.columns(2)
+        with col1:
+            st.subheader("📷 Original Image")
+            st.image(src_img, use_column_width=True)
 
-    if mode == "AI Color Matcher":
-        st.subheader("📸 Original Image")
-        st.image(image, use_column_width=True)
+        with col2:
+            st.subheader("🎨 Reference Grade")
+            st.image(ref_img, use_column_width=True)
 
-        st.sidebar.markdown("---")
-        st.sidebar.subheader("🎯 Reference Color Grade")
-        ref_file = st.sidebar.file_uploader(
-            "Upload Graded Reference Image",
-            type=["jpg", "jpeg", "png"],
-            key="ref",
+        if st.sidebar.button("✨ Apply Pro Color Match"):
+            with st.spinner("Processing Cinematic Color Grade..."):
+                graded_img = apply_color_matching(src_img, ref_img)
+            st.subheader("🔥 Professional Color Matched Output")
+            st.image(graded_img, use_column_width=True)
+    else:
+        st.info("Please upload both Original and Reference images in the sidebar.")
+
+# --- Manual Professional Mode ---
+elif mode == "Manual Professional":
+    uploaded_file = st.sidebar.file_uploader(
+        "Upload Image for Grading", type=["jpg", "jpeg", "png"]
+    )
+
+    if uploaded_file:
+        img = Image.open(uploaded_file).convert("RGB")
+
+        st.sidebar.subheader("⚡ Quick Presets")
+        preset = st.sidebar.selectbox(
+            "Choose Style",
+            ["Custom", "Vivid Cinematic", "Moody Dark", "Warm Golden", "B&W Pro"],
         )
 
-        if ref_file is not None:
-            ref_image = Image.open(ref_file)
-            st.sidebar.image(ref_image, use_column_width=True)
-
-            if st.sidebar.button("✨ Apply Pro Color Match"):
-                with st.spinner("Matching colors accurately..."):
-                    matched_result = professional_color_match(image, ref_image)
-                    st.subheader("🔥 Professional Color Matched Output")
-                    st.image(matched_result, use_column_width=True)
-        else:
-            st.info(
-                "👈 Upload a reference image in the sidebar whose color you want to copy."
-            )
-
-    elif mode == "Manual Professional":
-        st.subheader("📸 Original Image")
-        st.image(image, use_column_width=True)
-
-        st.sidebar.subheader("⚙️ Color Wheels & Tones")
-        brightness = st.sidebar.slider("Brightness", -50, 50, 0)
-        contrast = st.sidebar.slider("Contrast", 0.5, 2.0, 1.0, 0.1)
-        saturation = st.sidebar.slider("Saturation", 0.0, 2.5, 1.0, 0.1)
-        temperature = st.sidebar.slider("Temperature (Warm/Cool)", -30, 30, 0)
-        tint = st.sidebar.slider("Tint (Green/Magenta)", -30, 30, 0)
-        shadows = st.sidebar.slider("Shadows", -30, 30, 0)
-        highlights = st.sidebar.slider("Highlights", -30, 30, 0)
-        sharpness = st.sidebar.slider("Clarity / Sharpness", 0, 10, 0)
-
-        processed = manual_grading(
-            image,
-            brightness,
-            contrast,
-            saturation,
-            temperature,
-            tint,
-            shadows,
-            highlights,
-            sharpness,
+        # Preset values configuration
+        b, c, e, sh, hl, sat, sharp, cl, vig = (
+            0,
+            1.0,
+            0,
+            0,
+            0,
+            1.0,
+            1.0,
+            0,
+            0,
         )
 
-        st.subheader("✨ Graded Output")
-        st.image(processed, use_column_width=True)
+        if preset == "Vivid Cinematic":
+            c, sat, sharp, vig = 1.25, 1.3, 1.5, 20
+        elif preset == "Moody Dark":
+            e, c, sh, hl, vig = -15, 1.3, -25, -20, 50
+        elif preset == "Warm Golden":
+            b, sat, sh = 10, 1.2, 15
+        elif preset == "B&W Pro":
+            sat, c, sharp = 0.0, 1.4, 1.5
+
+        st.sidebar.subheader("🎚️ Advanced Adjustments")
+        b = st.sidebar.slider("Brightness", -50, 50, b)
+        c = st.sidebar.slider("Contrast", 0.5, 2.0, c)
+        e = st.sidebar.slider("Exposure", -50, 50, e)
+        sh = st.sidebar.slider("Shadows", -50, 50, sh)
+        hl = st.sidebar.slider("Highlights", -50, 50, hl)
+        sat = st.sidebar.slider("Saturation", 0.0, 2.0, sat)
+        sharp = st.sidebar.slider("Sharpness", 1.0, 3.0, sharp)
+        vig = st.sidebar.slider("Vignette", 0, 100, vig)
+
+        processed_img = apply_manual_adjustments(
+            img, b, c, e, sh, hl, sat, sharp, 0, vig
+        )
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.subheader("Original")
+            st.image(img, use_column_width=True)
+        with col2:
+            st.subheader("Graded Output")
+            st.image(processed_img, use_column_width=True)
+    else:
+        st.info("Please upload an image from the sidebar to start manual grading.")
